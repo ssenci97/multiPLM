@@ -16,7 +16,7 @@ YAML_PATH = "configs/param_configs.yaml"
 SCRIPT_KEY = "merge"
 MAX_PART_GB = 20.0
 KEEP_CHUNKS = False
-SAME_KEYS = ("backend", "revision", "input_sha256", "layers", "pooling", "store_dtype", "compute_dtype", "max_length", "weights_sha256")
+SAME_KEYS = ("backend", "revision", "input_sha256", "layers", "pooling", "store_dtype", "compute_dtype", "max_length", "weights_sha256", "logits", "logits_vocab", "sequence")
 ###################################### CONFIG_AND_PARSER
 parser = argparse.ArgumentParser(description="Merge shard chunks into the final safetensors embeddings of one sample and backend")
 parser.add_argument("--sample", type=str, default=None)
@@ -52,6 +52,11 @@ def markers(root: Path, shards: int) -> list[dict]:
     same = {json.dumps({k: v for k, v in m.items() if k in SAME_KEYS}, sort_keys=True) for m in out}
     if len(same) != 1: sys.exit("[PYTHON-INFO] !! shards were embedded with different inputs or settings: remove the .shards folder and rerun")
     return out
+def structures(ms: list[dict]) -> dict | None:
+    """Structure counts of every shard together (None when no shard folded)."""
+    got = [m["structures"] for m in ms if m.get("structures")]
+    if not got: return None
+    return dict(dir=got[0]["dir"], steps=got[0]["steps"], written=sum(g["written"] for g in got), present=sum(g["present"] for g in got), failed={k: v for g in got for k, v in g["failed"].items()})
 ###################################### MAIN
 def main() -> None:
     """Merge, write the provenance record and drop the chunk files."""
@@ -65,8 +70,10 @@ def main() -> None:
     if sum(store.chunk_meta(c)["rows"] for c in tqdm(files, desc="chunk headers", mininterval=30)) != sum(m["proteins"] for m in ms): sys.exit(f"[PYTHON-INFO] !! chunk files of {root} do not match the shard markers (deleted after an earlier merge?): remove {root} and rerun the embed jobs")
     m0 = ms[0]
     meta = dict(sample=args.sample, backend=m0["backend"], revision=m0["revision"], input_sha256=m0["input_sha256"], layers=json.dumps(m0["layers"]), pooling=json.dumps(m0["pooling"]), store_dtype=m0["store_dtype"], compute_dtype=m0["compute_dtype"], max_length=m0["max_length"], mean="masked mean over real residues (special tokens and padding excluded)")
+    if m0.get("logits"): meta.update(logits_vocab=json.dumps(m0["logits_vocab"]), logits="residue logits of the LM head, one column per logits_vocab token, special tokens and padding excluded")
+    if m0.get("sequence"): meta.update(sequence="embedded residues as uint8 ASCII, row i aligned with row i of every */tokens key (read with store.read_sequence)")
     index = store.merge(files, out, args.sample, int(args.max_part_gb * 1e9), meta)
-    prov = dict(meta, layers=m0["layers"], pooling=m0["pooling"], n=index["n"], keys=index["keys"], parts=index["parts"], weights_sha256=m0["weights_sha256"], truncated=sum(m["truncated"] for m in ms), dim=m0["dim"],
+    prov = dict(meta, layers=m0["layers"], pooling=m0["pooling"], n=index["n"], keys=index["keys"], parts=index["parts"], weights_sha256=m0["weights_sha256"], truncated=sum(m["truncated"] for m in ms), dim=m0["dim"], logits_vocab=m0.get("logits_vocab"), structures=structures(ms),
                 shards=[dict(shard=m["shard"], proteins=m["proteins"], chunks=m["chunks"], elapsed_s=m["elapsed_s"], gpu=m["gpu"], finished=m["finished"]) for m in ms], merged=f"{datetime.datetime.now():%F %T}")
     tmp = out / f".{args.sample}.json.tmp"; tmp.write_text(json.dumps(prov, indent=1)); tmp.replace(out / f"{args.sample}.json")
     if not args.keep_chunks:

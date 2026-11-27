@@ -14,7 +14,7 @@ import shutil
 import sys
 import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from backends import poolings, registry, resolve_layers
+from backends import FOLDS, LOGIT_COLS, poolings, registry, resolve_layers
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
@@ -49,7 +49,7 @@ def validate(samples: list[dict]) -> list[str]:
         if q and ("\t" in q or "\n" in q): errs.append(f"row {i}: the UniProtKB query must be one line")
     return errs
 def validate_params(params: dict, root: str) -> list[str]:
-    """Check embed.backends against configs/tools.tsv and embed.layers / embed.pooling against each backend's real layer count."""
+    """Check embed.backends against configs/tools.tsv, embed.layers / embed.pooling against each backend's real layer count, and that logits / structures have at least one backend able to produce them."""
     e = params.get("embed") or {}; names = e.get("backends") or []
     known = registry(f"{root}/configs/tools.tsv")
     errs = [] if names else ["param_configs.yaml: embed.backends lists no backend"]
@@ -58,6 +58,10 @@ def validate_params(params: dict, root: str) -> list[str]:
         try: [poolings(e.get("pooling", ["mean"]), k, known[b]["n_layers"]) for k in resolve_layers(known[b], e.get("layers", [-1]))]
         except ValueError as x: errs.append(f"param_configs.yaml embed: {x}")
     if e.get("store_dtype", "float32") not in ("float32", "float16"): errs.append("param_configs.yaml embed.store_dtype: float32 or float16")
+    fams = {known[b]["family"] for b in names if b in known}
+    if e.get("logits") and fams and not fams & set(LOGIT_COLS): errs.append("param_configs.yaml embed.logits: no listed backend has an LM head (ProtT5/ProstT5 are encoder only)")
+    if e.get("structures") and fams and not fams & set(FOLDS): errs.append("param_configs.yaml embed.structures: only esm3_sm_open_v1 generates structures")
+    if not isinstance(e.get("structure_steps", 8), int) or e.get("structure_steps", 8) < 1: errs.append("param_configs.yaml embed.structure_steps: a positive integer")
     return errs
 def uniprot_file(root: str, sid: str, text: str, reviewed: bool) -> str:
     """Path of the prefetched FASTA of one sample (data/uniprot/<sample>/<key of the exact query>.fasta), shared with src/prefetch.py."""

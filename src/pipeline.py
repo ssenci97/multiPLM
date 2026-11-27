@@ -30,7 +30,7 @@ COLS = ["key", "step", "label", "jobid", "log", "node", "partition", "gpu", "cpu
 RES = dict(weights=(1, 1000, 120), prepare=(1, 1000, 30), dedup=(1, 1000, 60), merge=(1, 1000, 60), summary=(1, 1000, 120))
 EST = dict(weights=20, prepare=3, dedup=5, merge=5, summary=10, embed=30)
 DEDUP = dict(enabled=False, scope="sample")
-EMBED = dict(backends=[], layers=[-1], pooling=["mean"], store_dtype="float32", max_length=0, shard_proteins=25000, size_warn_gb=50, size_cap_gb=500)
+EMBED = dict(backends=[], layers=[-1], pooling=["mean"], store_dtype="float32", max_length=0, shard_proteins=25000, size_warn_gb=50, size_cap_gb=500, logits=False, sequence=False, structures=False)
 LENGTHS = {}
 TWONN_RUNTIME_MB = 5000
 GPU_RES = {
@@ -136,7 +136,7 @@ def plan(name: str, root: str = ROOT) -> list[dict]:
             n = len(lengths_of(src[s])); K = max(1, -(-n // int(E["shard_proteins"])))
             root_s = f"{a}/embeddings/{b}/{s}.shards"
             for k in range(1, K + 1):
-                add(f"embed.{b}.{s}.{k}", STEPS[3], f"embed {b} {s} {k}/{K}", "03_embed.sh", [s, b, tools[b]["env"], emb_in[s], k, K, f"{root_s}/shard_{k}", f"{root_s}/shard_{k}.done.json"],
+                add(f"embed.{b}.{s}.{k}", STEPS[3], f"embed {b} {s} {k}/{K}", "03_embed.sh", [s, b, tools[b]["env"], emb_in[s], k, K, f"{root_s}/shard_{k}", f"{root_s}/shard_{k}.done.json", f"{a}/structures/{b}/{s}"],
                     [f"{root_s}/shard_{k}.done.json"], f"{a}/logs/03_embed/{b}/{s}.{k}.log", [emb_dep[s], f"weights.{b}"], inputs=[emb_in[s], f"data/models/{b}/CHECKSUMS"], gpu=True, res=GPU_RES.get(b, (2, 8000, 240)), part=part)
             add(f"merge.{b}.{s}", STEPS[4], f"merge {b} {s}", "04_merge.sh", [s, b, K, root_s, f"{a}/embeddings/{b}"], [f"{a}/embeddings/{b}/{s}.index.json", f"{a}/embeddings/{b}/{s}.ids.json", f"{a}/embeddings/{b}/{s}.json"],
                 f"{a}/logs/04_merge/{b}/{s}.log", [f"embed.{b}.{s}.{k}" for k in range(1, K + 1)], inputs=[f"{root_s}/shard_{k}.done.json" for k in range(1, K + 1)])
@@ -149,7 +149,7 @@ def plan(name: str, root: str = ROOT) -> list[dict]:
     check_paths(jobs, name, root)
     return jobs
 def estimate(name: str, root: str = ROOT) -> dict:
-    """Size of the final embeddings: proteins x (mean: dim | tokens: residues x dim) x layers x bytes, per sample and backend, against embed.size_warn_gb / size_cap_gb."""
+    """Size of the final embeddings: proteins x (mean: dim | tokens: residues x dim) x layers x bytes, plus residues x logit columns x bytes and residues x 1 byte for the sequence, per sample and backend, against embed.size_warn_gb / size_cap_gb."""
     inp = f"{root}/results/{name}/inputs"
     P = analysis.load_yaml(f"{inp}/params.yaml"); E = {**EMBED, **(P.get("embed") or {})}
     tools = backends_mod.registry(f"{inp}/tools.tsv"); rows, counts = [], {}
@@ -162,7 +162,7 @@ def estimate(name: str, root: str = ROOT) -> dict:
             lim = min([x for x in (1022 if spec["family"] == "esm2" else 0, int(E["max_length"])) if x] or [0])
             res = sum(min(x, lim) if lim else x for x in L)
             pools = [backends_mod.poolings(E["pooling"], k, spec["n_layers"]) for k in layers]
-            gb = (len(L) * sum("mean" in p for p in pools) + res * sum("tokens" in p for p in pools)) * spec["dim"] * nbytes / 1e9
+            gb = ((len(L) * sum("mean" in p for p in pools) + res * sum("tokens" in p for p in pools)) * spec["dim"] * nbytes + res * (backends_mod.LOGIT_COLS.get(spec["family"], 0) * nbytes * bool(E["logits"]) + bool(E["sequence"]))) / 1e9
             rows.append(dict(sample=r["sample_id"], backend=b, proteins=len(L), residues=res, layers=len(layers), dim=spec["dim"], gb=round(gb, 3)))
     total, n_all = round(sum(x["gb"] for x in rows), 3), sum(counts.values())
     hard = [f"sample {s}: {n:,} proteins exceed the hard cap of {analysis.MAX_PROTEINS_SAMPLE:,} per sample" for s, n in counts.items() if n > analysis.MAX_PROTEINS_SAMPLE]

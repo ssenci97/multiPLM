@@ -1,12 +1,13 @@
-"""ESM3 backend (EvolutionaryScale esm, esm-evo venv): the locally downloaded esm3-sm-open-v1 weights only, sequence track only, one protein at a time; final-layer residue embeddings with BOS/EOS removed (the forward pass exposes no intermediate layer). No API (Forge/Biohub) access."""
+"""ESM3 backend (EvolutionaryScale esm, esm-evo venv): the locally downloaded esm3-sm-open-v1 weights only, one protein at a time; final-layer residue embeddings and sequence logits (tokenizer columns) with BOS/EOS removed (the forward pass exposes no intermediate layer), and structure-track generation written as PDB. No API (Forge/Biohub) access."""
 ###################################### DEPENDENCIES_AND_CONSTANTS
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
 import torch
 import esm.pretrained
 import esm.utils.constants.esm3 as esm_constants
-from esm.sdk.api import ESMProtein
+from esm.sdk.api import ESMProtein, ESMProteinError, GenerationConfig
 from backends import torch_dtype
 ###################################### HELPER_FUNCTIONS
 def load(spec: dict, files: Path, device: torch.device, dtype: str) -> SimpleNamespace:
@@ -29,13 +30,23 @@ def load(spec: dict, files: Path, device: torch.device, dtype: str) -> SimpleNam
     _, name = torch_dtype("fp32" if dtype == "fp16" else dtype, device)
     model = model.eval()
     n = len(model.transformer.blocks)
-    def residues(seqs: list[str], layers: list[int]) -> dict[int, list[np.ndarray]]:
-        """Final-layer residue matrices, one protein at a time."""
+    v = model.tokenizers.sequence.vocab_size
+    def residues(seqs: list[str], layers: list[int], logits: bool = False) -> tuple[dict[int, list[np.ndarray]], list[np.ndarray] | None]:
+        """Final-layer residue matrices, and the residue logits when asked, one protein at a time."""
         if layers != [n]: raise ValueError(f"esm3 exposes only its last layer ({n}), asked {layers}")
-        out = []
+        reps, lgs = [], []
         with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=name == "bf16"):
             for s in seqs:
                 t = model.encode(ESMProtein(sequence=s))
-                out.append(model(sequence_tokens=t.sequence.unsqueeze(0)).embeddings[0, 1:len(s) + 1].float().cpu().numpy())
-        return {n: out}
-    return SimpleNamespace(dim=model.encoder.sequence_embed.embedding_dim, n_layers=n, max_length=0, dtype=name, one_at_a_time=True, residues=residues)
+                out = model(sequence_tokens=t.sequence.unsqueeze(0))
+                reps.append(out.embeddings[0, 1:len(s) + 1].float().cpu().numpy())
+                if logits: lgs.append(out.sequence_logits[0, 1:len(s) + 1, :v].float().cpu().numpy())
+        return {n: reps}, lgs if logits else None
+    def fold(seq: str, path: Path, seed: int, steps: int) -> None:
+        """Generate the structure track of one sequence (seeded, fp32) and write it as PDB atomically."""
+        torch.manual_seed(seed)
+        with torch.no_grad(): got = model.generate(ESMProtein(sequence=seq), GenerationConfig(track="structure", num_steps=steps))
+        if isinstance(got, ESMProteinError): raise RuntimeError(f"esm3 generate: {got.error_msg}")
+        tmp = Path(path).with_name(Path(path).name + ".tmp")
+        got.to_pdb(str(tmp)); os.replace(tmp, path)
+    return SimpleNamespace(dim=model.encoder.sequence_embed.embedding_dim, n_layers=n, max_length=0, dtype=name, one_at_a_time=True, vocab=model.tokenizers.sequence.convert_ids_to_tokens(range(v)), fold=fold, residues=residues)

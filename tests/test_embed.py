@@ -100,3 +100,44 @@ def test_bf16_detection_ignores_emulation(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", fake)
     import backends
     assert backends.torch_dtype("auto", types.SimpleNamespace(type="cuda")) == ("f32", "fp32") and seen["emu"] is False
+
+def test_logits_and_sequence_are_stored_on_the_token_offsets(world):
+    tmp, _ = world
+    out = tmp / "l"
+    for k in (1, 2): assert shard(world, out, k, 2, extra=["--logits", "--sequence", "--pooling", "[mean]"]).returncode == 0
+    idx = merged(world, out, 2)
+    index, ids = json.loads(idx.read_text()), json.loads((idx.parent / "s.ids.json").read_text())
+    assert index["keys"]["logits/tokens"]["per"] == "residue" and index["keys"]["sequence/tokens"]["dtype"] == "U8"
+    seqs = dict(zip([x[1:] for x in FASTA.split("\n")[0::2]], FASTA.split("\n")[1::2]))
+    rows = [ids[p] for p in seqs]
+    assert store.read_sequence(idx, rows) == list(seqs.values())
+    for (p, s), lg in zip(seqs.items(), store.read_rows(idx, rows, "logits/tokens")):
+        assert lg.shape == (len(s), 20) and "".join("ACDEFGHIKLMNPQRSTVWY"[j] for j in lg.argmax(1)) == s
+    prov = json.loads((idx.parent / "s.json").read_text())
+    assert prov["logits_vocab"] == list("ACDEFGHIKLMNPQRSTVWY") and json.loads(index["metadata"]["logits_vocab"]) == prov["logits_vocab"]
+
+def test_turning_logits_on_discards_old_chunks(world):
+    tmp, _ = world
+    out = tmp / "t"
+    assert shard(world, out, 1, 1).returncode == 0
+    r = shard(world, out, 1, 1, extra=["--logits"])
+    assert r.returncode == 0 and "discarded" in r.stdout and "logits/tokens" in store.chunk_meta(store.chunks(out / "shard_1")[0])["shapes"]
+
+def test_structures_are_written_once_and_failures_recorded(world):
+    tmp, _ = world
+    out, pdb = tmp / "f", tmp / "pdb"
+    extra = ["--structures", "--structure_dir", str(pdb)]
+    for k in (1, 2): assert shard(world, out, k, 2, extra=extra, MP_FAKE_FOLD_FAIL="MKVLAG").returncode == 0
+    ok = sorted(p.stem for p in pdb.glob("*.pdb"))
+    assert ok and all(not s.startswith("MKVLAG") for p, s in zip(FASTA.split("\n")[0::2], FASTA.split("\n")[1::2]) if p[1:] in ok)
+    assert not list(pdb.glob("*.tmp"))
+    first = (pdb / f"{ok[0]}.pdb").read_text()
+    for k in (1, 2): (out / f"shard_{k}.done.json").unlink(); assert shard(world, out, k, 2, extra=extra).returncode == 0
+    assert (pdb / f"{ok[0]}.pdb").read_text() == first and len(list(pdb.glob("*.pdb"))) == 23
+    prov = json.loads((merged(world, out, 2).parent / "s.json").read_text())
+    assert prov["structures"]["written"] + prov["structures"]["present"] == 23 and not prov["structures"]["failed"]
+
+def test_structures_need_a_folder(world):
+    tmp, _ = world
+    r = shard(world, tmp / "g", 1, 1, extra=["--structures"])
+    assert r.returncode != 0 and "--structure_dir" in r.stderr

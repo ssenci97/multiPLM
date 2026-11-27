@@ -28,6 +28,10 @@ embed:
   size_cap_gb: 500
   allow_cpu: false
   verify_weights: full
+  logits: false
+  sequence: false
+  structures: false
+  structure_steps: 8
 merge:
   max_part_gb: 20.0
   keep_chunks: false

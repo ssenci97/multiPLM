@@ -76,3 +76,13 @@ def test_all_layers_means_last_for_last_layer_only_backends():
     from backends import registry, resolve_layers
     reg = registry(f"{ROOT}/configs/tools.tsv")
     assert resolve_layers(reg["esm3_sm_open_v1"], "all") == [48] and resolve_layers(reg["esm2_t6_8M"], "all") == list(range(1, 7))
+
+def test_logits_and_structures_need_a_capable_backend(tmp_path):
+    import shutil
+    from conftest import load
+    analysis = load("analysis")
+    (tmp_path / "configs").mkdir(); shutil.copy(f"{ROOT}/configs/tools.tsv", tmp_path / "configs" / "tools.tsv")
+    check = lambda **e: analysis.validate_params(dict(embed=dict(e)), str(tmp_path))
+    assert check(backends=["prott5_xl_half"], logits=True) and check(backends=["esmc_300m"], structures=True)
+    assert not check(backends=["prott5_xl_half", "esm2_t6_8M"], logits=True) and not check(backends=["esm3_sm_open_v1"], structures=True, logits=True)
+    assert check(backends=["esm3_sm_open_v1"], structure_steps=0)

@@ -290,7 +290,7 @@ def results(name: str) -> dict:
     a = f"{RESULTS}/{name}"
     out["embeddings"], out["samples"] = tsv_rows(f"{a}/summary.tsv"), tsv_rows(f"{a}/samples_summary.tsv")
     if os.path.isfile(f"{a}/aggregates.json"): out["aggregates"] = json.load(open(f"{a}/aggregates.json"))
-    P = read_yaml(f"{a}/inputs/params.yaml"); out["backends"] = (P.get("embed") or {}).get("backends", []); out["settings"] = {k: (P.get("embed") or {}).get(k) for k in ("layers", "pooling", "store_dtype")}
+    P = read_yaml(f"{a}/inputs/params.yaml"); out["backends"] = (P.get("embed") or {}).get("backends", []); out["settings"] = {k: (P.get("embed") or {}).get(k) for k in ("layers", "pooling", "store_dtype", "logits", "sequence", "structures")}
     out["sample_ids"] = [r["sample_id"] for r in tsv_rows(f"{a}/inputs/samples.tsv")]
     for f in sorted(os.listdir(f"{a}/meta")) if os.path.isdir(f"{a}/meta") else []:
         if f.endswith(".json"):

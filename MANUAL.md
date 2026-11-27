@@ -127,6 +127,9 @@ results/<analysis>/
 | `embed.size_warn_gb`, `size_cap_gb` | 50, 500 | warn above, refuse above unless `--allow-large` |
 | hard protein caps | 100 000 per sample, 200 000 per analysis | not a parameter: `MAX_PROTEINS_SAMPLE` and `MAX_PROTEINS_ANALYSIS` in `src/analysis.py`. `prefetch.py` refuses a UniProt query above the sample cap before downloading anything; `pipeline.py` (also `--dry-run` and the console size line) refuses a sample or an analysis above them. `--allow-large` does not apply |
 | `embed.batch_tokens`, `max_length`, `dtype`, `verify_weights` | 4096, 0, auto, full | padded tokens per batch; truncation; compute precision; sha256 of the weights before every shard |
+| `embed.logits` | false | store `logits/tokens` (residues × 33 LM-head columns, `store_dtype`); ESM2, ESMC, ESM3 only, ProtT5/ProstT5 (encoder only) are skipped with a log line |
+| `embed.sequence` | false | store `sequence/tokens`: the embedded residues as uint8 ASCII, aligned row by row with every `*/tokens` key |
+| `embed.structures`, `structure_steps` | false, 8 | ESM3 only: generate the structure track (seeded per protein) and write `structures/<b>/<s>/<id>.pdb`; other backends are skipped. Slow: raise the esm3 walltime before large runs |
 | `merge.max_part_gb`, `keep_chunks` | 20, false | row-split the final file above this size; keep chunk files |
 | `summarize.twonn.*` | enabled false; max_points 10000; mu_fraction 0.9; n_min 20; metric euclidean; tokens true | §12 |
 | `summarize.pca.*` | enabled false; per_sample_cap 1000; hex_bins 30; per_sample_pca false; max_components 50 | §13 |
@@ -146,12 +149,13 @@ results/<analysis>/
 
 | Item | Content |
 |---|---|
-| Tensors | `layer_<k>/mean` (proteins × dim); `layer_<k>/tokens` (residues × dim), where protein i's rows are `token_offsets[i]:token_offsets[i+1]`; `lengths` (original lengths); `truncated` |
+| Tensors | `layer_<k>/mean` (proteins × dim); `layer_<k>/tokens` (residues × dim), where protein i's rows are `token_offsets[i]:token_offsets[i+1]`; optional `logits/tokens` (residues × vocab, columns named by `logits_vocab` in the metadata) and `sequence/tokens` (residues, uint8 ASCII) on the same offsets; `lengths` (original lengths); `truncated` |
 | Header metadata | sample, backend, revision, input sha256, layers, pooling, store and compute dtype, max length, row range |
 | `<s>.index.json` | number of proteins, keys (dtype, shape per row, per protein or per residue), parts with row ranges, metadata |
 | `<s>.ids.json` | `{protein id: row}`. **Rows are not in FASTA order** (length-sorted batches dealt to shards); always map ids through this file |
-| `<s>.json` | provenance: everything above plus the sha256 of every weight file, shards (proteins, chunks, time, GPU) and truncation count |
-| Size estimate | proteins × (mean: dim; tokens: residues × dim) × layers × bytes, printed per sample and backend by `--dry-run` and at submission |
+| `<s>.json` | provenance: everything above plus the sha256 of every weight file, shards (proteins, chunks, time, GPU), truncation count, `logits_vocab` and structure counts (written, already present, failed ids) |
+| `structures/<b>/<s>/<id>.pdb` | ESM3 structure track (`embed.structures`); characters of the id other than letters, digits, `.`, `_`, `-` become `_`; existing files are kept on rerun |
+| Size estimate | proteins × (mean: dim; tokens: residues × dim) × layers × bytes, + residues × 33 × bytes (logits) + residues (sequence), printed per sample and backend by `--dry-run` and at submission |
 
 ```python
 import json
@@ -162,7 +166,7 @@ with safe_open(f"results/<a>/embeddings/esmc_300m/{part['file']}", framework="nu
     first100 = f.get_slice("layer_30/mean")[0:100]
 ```
 
-`src/store.py` also has `read_rows` (any rows, any part) and `iter_blocks`.
+`src/store.py` also has `read_rows` (any rows, any part), `read_sequence` (residues of any rows, aligned with their `*/tokens` rows) and `iter_blocks`.
 
 ## 10. Running
 

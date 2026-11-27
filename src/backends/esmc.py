@@ -1,4 +1,4 @@
-"""ESMC backend (EvolutionaryScale esm, esm-evo venv): 300m/600m through the esm builders, 6B shard by shard; residue representations of the requested layers, BOS/EOS/padding removed (layer n_layers is the final normed output, lower layers are raw block outputs)."""
+"""ESMC backend (EvolutionaryScale esm, esm-evo venv): 300m/600m through the esm builders, 6B shard by shard; residue representations of the requested layers and the sequence-head logits (tokenizer columns), BOS/EOS/padding removed (layer n_layers is the final normed output, lower layers are raw block outputs)."""
 ###################################### DEPENDENCIES_AND_CONSTANTS
 import gc
 import json
@@ -105,11 +105,13 @@ def load(spec: dict, files: Path, device: torch.device, dtype: str) -> SimpleNam
     model = model.to(dt).eval()
     pad = model.tokenizer.pad_token_id
     n = len(model.transformer.blocks)
-    def residues(seqs: list[str], layers: list[int]) -> dict[int, list[np.ndarray]]:
-        """Per-layer residue matrices of a padded batch."""
+    v = model.tokenizer.vocab_size
+    def residues(seqs: list[str], layers: list[int], logits: bool = False) -> tuple[dict[int, list[np.ndarray]], list[np.ndarray] | None]:
+        """Per-layer residue matrices of a padded batch, and the residue logits when asked."""
         with torch.inference_mode():
             toks = model._tokenize(seqs)
             out = model(sequence_tokens=toks, sequence_id=toks != pad)
         rep = {k: out.embeddings if k == n else out.hidden_states[k - 1] for k in layers}
-        return {k: [rep[k][i, 1:len(s) + 1].float().cpu().numpy() for i, s in enumerate(seqs)] for k in layers}
-    return SimpleNamespace(dim=model.embed.embedding_dim, n_layers=n, max_length=0, dtype=name, one_at_a_time=False, residues=residues)
+        reps = {k: [rep[k][i, 1:len(s) + 1].float().cpu().numpy() for i, s in enumerate(seqs)] for k in layers}
+        return reps, [out.sequence_logits[i, 1:len(s) + 1, :v].float().cpu().numpy() for i, s in enumerate(seqs)] if logits else None
+    return SimpleNamespace(dim=model.embed.embedding_dim, n_layers=n, max_length=0, dtype=name, one_at_a_time=False, vocab=model.tokenizer.convert_ids_to_tokens(range(v)), fold=None, residues=residues)

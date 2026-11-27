@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Embed one shard of a validated FASTA with one backend into atomic safetensors chunk files, resuming from the last complete chunk."""
+"""Embed one shard of a validated FASTA with one backend into atomic safetensors chunk files (embeddings, optionally logits and the residues), resuming from the last complete chunk; optionally fold the shard into PDB files."""
 ###################################### DEPENDENCIES_AND_CONSTANTS
 import argparse
 import datetime
@@ -8,11 +8,13 @@ import json
 from pathlib import Path
 import queue
 import random
+import re
 import resource
 import shutil
 import sys
 import threading
 import time
+import zlib
 import numpy as np
 from tqdm import tqdm
 import yaml
@@ -34,6 +36,10 @@ FLUSH_MB = 256
 ALLOW_CPU = False
 VERIFY_WEIGHTS = "full"
 QUEUE_DEPTH = 4
+LOGITS = False
+SEQUENCE = False
+STRUCTURES = False
+STRUCTURE_STEPS = 8
 random.seed(SEED)
 np.random.seed(SEED)
 ###################################### CONFIG_AND_PARSER
@@ -55,10 +61,15 @@ parser.add_argument("--flush_proteins", type=int, default=FLUSH_PROTEINS, help="
 parser.add_argument("--flush_mb", type=int, default=FLUSH_MB, help="... or after this many MB of vectors")
 parser.add_argument("--allow_cpu", action=argparse.BooleanOptionalAction, default=ALLOW_CPU, help="Run on CPU when no GPU is visible")
 parser.add_argument("--verify_weights", type=str, default=VERIFY_WEIGHTS, choices=["full", "list"], help="full: sha256 of every weight file; list: file names only")
+parser.add_argument("--logits", action=argparse.BooleanOptionalAction, default=LOGITS, help="Store residue logits (logits/tokens); skipped for backends without LM head")
+parser.add_argument("--sequence", action=argparse.BooleanOptionalAction, default=SEQUENCE, help="Store the embedded residues (sequence/tokens, uint8 ASCII) aligned with the residue tensors")
+parser.add_argument("--structures", action=argparse.BooleanOptionalAction, default=STRUCTURES, help="Write one PDB per protein into --structure_dir; skipped for backends without structure track")
+parser.add_argument("--structure_steps", type=int, default=STRUCTURE_STEPS, help="Decoding steps of the structure generation")
+parser.add_argument("--structure_dir", type=str, default=None, help="Folder of the PDB files of this sample")
 parser.add_argument("--yaml-in", nargs="?", const=YAML_PATH, default=YAML_PATH)
 parser.add_argument("--yaml-out", nargs="?", const=YAML_PATH, default=None)
 cli_preview, _ = parser.parse_known_args()
-params = dict(models_dir=MODELS_DIR, batch_tokens=BATCH_TOKENS, max_length=MAX_LENGTH, dtype=DTYPE, layers=LAYERS, pooling=POOLING, store_dtype=STORE_DTYPE, flush_proteins=FLUSH_PROTEINS, flush_mb=FLUSH_MB, allow_cpu=ALLOW_CPU, verify_weights=VERIFY_WEIGHTS)
+params = dict(models_dir=MODELS_DIR, batch_tokens=BATCH_TOKENS, max_length=MAX_LENGTH, dtype=DTYPE, layers=LAYERS, pooling=POOLING, store_dtype=STORE_DTYPE, flush_proteins=FLUSH_PROTEINS, flush_mb=FLUSH_MB, allow_cpu=ALLOW_CPU, verify_weights=VERIFY_WEIGHTS, logits=LOGITS, sequence=SEQUENCE, structures=STRUCTURES, structure_steps=STRUCTURE_STEPS)
 if cli_preview.yaml_in and Path(cli_preview.yaml_in).exists():
     config_data = yaml.safe_load(Path(cli_preview.yaml_in).read_text()) or {}
     params.update({k: v for k, v in (config_data.get(SCRIPT_KEY) or {}).items() if k in params})
@@ -91,9 +102,32 @@ def pick_device(family: str) -> object:
     torch.manual_seed(SEED)
     if not torch.cuda.is_available() and not args.allow_cpu: sys.exit("[PYTHON-INFO] !! no GPU visible (singularity --nv on a GPU node?) and allow_cpu is off")
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-def settings(spec: dict, input_sha: str, layers: list[int], pools: dict, compute_dtype: str) -> dict:
-    """Everything that changes the bytes of a shard, including the precision actually used; a chunk folder written with other settings is discarded."""
-    return dict(backend=spec["name"], revision=spec["commit"], input_sha256=input_sha, shard=args.shard, shards=args.shards, layers=layers, pooling={str(k): v for k, v in pools.items()}, store_dtype=args.store_dtype, max_length=args.max_length, batch_tokens=args.batch_tokens, dtype=args.dtype, compute_dtype=compute_dtype)
+def settings(spec: dict, input_sha: str, layers: list[int], pools: dict, compute_dtype: str, vocab: list[str] | None) -> dict:
+    """Everything that changes the bytes of a shard, including the precision actually used and the logit columns; a chunk folder written with other settings is discarded."""
+    return dict(backend=spec["name"], revision=spec["commit"], input_sha256=input_sha, shard=args.shard, shards=args.shards, layers=layers, pooling={str(k): v for k, v in pools.items()}, store_dtype=args.store_dtype, max_length=args.max_length, batch_tokens=args.batch_tokens, dtype=args.dtype, compute_dtype=compute_dtype, logits=vocab is not None, logits_vocab=vocab, sequence=args.sequence)
+def safe_name(rid: str) -> str:
+    """File name of a FASTA id (characters other than letters, digits, '.', '_' and '-' become '_')."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", rid)
+def fold_shard(be: object, rows: list[int], ids: list[str], seqs: list[str]) -> dict:
+    """Write <structure_dir>/<id>.pdb for the shard's proteins, skipping files already there, seeded per protein so shards and reruns agree.
+
+    Args:
+        be (object): Backend handle with fold.
+        rows (list[int]): Record indices of this shard.
+        ids (list[str]): FASTA ids of every record.
+        seqs (list[str]): Embedded (possibly truncated) sequences of every record.
+
+    Returns:
+        dict: Folder, steps, written, already present and failed ids with their error.
+    """
+    d = Path(args.structure_dir); d.mkdir(parents=True, exist_ok=True)
+    out = dict(dir=str(d), steps=args.structure_steps, written=0, present=0, failed={})
+    for i in tqdm(rows, desc="fold", mininterval=30):
+        p = d / f"{safe_name(ids[i])}.pdb"
+        if p.is_file(): out["present"] += 1; continue
+        try: be.fold(seqs[i], p, SEED ^ zlib.crc32(ids[i].encode()), args.structure_steps); out["written"] += 1
+        except Exception as e: out["failed"][ids[i]] = str(e)[:300]; log(f"!! structure of {ids[i]} failed: {e}")
+    return out
 def put(q: queue.Queue, item: object, state: dict) -> bool:
     """Hand an item to the writer without blocking forever: gives up (False) once the writer has failed."""
     while not state["error"]:
@@ -134,6 +168,7 @@ def main() -> None:
     if not (args.backend and args.fasta and args.chunk_dir and args.done):
         if args.yaml_out: return
         parser.error("--backend, --fasta, --chunk_dir and --done are required")
+    if args.structures and not args.structure_dir: parser.error("--structures needs --structure_dir")
     spec = registry()[args.backend]
     rec, problems = verify(model_dir(Path(args.models_dir), spec["name"]), spec, full=args.verify_weights == "full")
     if problems: sys.exit("[PYTHON-INFO] !! weights check failed, nothing embedded:\n  " + "\n  ".join(problems))
@@ -144,7 +179,10 @@ def main() -> None:
     device = pick_device(spec["family"])
     be = load_backend(spec["name"], Path(args.models_dir), device, args.dtype)
     if (be.n_layers, be.dim) != (spec["n_layers"], spec["dim"]): sys.exit(f"[PYTHON-INFO] !! {spec['name']} loaded with {be.n_layers} layers x {be.dim}, configs/tools.tsv says {spec['n_layers']} x {spec['dim']}: fix the pins table")
-    d, cfg = Path(args.chunk_dir), settings(spec, input_sha, layers, pools, be.dtype)
+    if args.logits and be.vocab is None: log(f"!! {spec['name']} has no LM head: logits skipped")
+    if args.structures and be.fold is None: log(f"!! {spec['name']} has no structure track: structures skipped")
+    vocab = be.vocab if args.logits else None
+    d, cfg = Path(args.chunk_dir), settings(spec, input_sha, layers, pools, be.dtype, vocab)
     if (d / "shard.json").is_file() and json.loads((d / "shard.json").read_text()) != cfg: shutil.rmtree(d); log(f"discarded {d}: written with other inputs or settings")
     d.mkdir(parents=True, exist_ok=True); (d / "shard.json").write_text(json.dumps(cfg, indent=1))
     limit = min([x for x in (be.max_length, args.max_length) if x] or [0])
@@ -163,10 +201,12 @@ def main() -> None:
         with tqdm(total=sum(len(g) for g in mine), initial=done_proteins, desc=f"{spec['name']} shard {args.shard}/{args.shards}", mininterval=30) as bar:
             while (item := qin.get()) is not None:
                 b, idx, batch = item
-                res = be.residues(batch, layers); out = {}
+                res, lg = be.residues(batch, layers, logits=vocab is not None); out = {}
                 for k in layers:
                     if "mean" in pools[k]: out[store.key(k, "mean")] = np.stack([m.mean(0) for m in res[k]]).astype(np_dt)
                     if "tokens" in pools[k]: out[store.key(k, "tokens")] = [m.astype(np_dt) for m in res[k]]
+                if vocab is not None: out[store.LOGITS] = [m.astype(np_dt) for m in lg]
+                if args.sequence: out[store.SEQUENCE] = [store.encode_sequence(s) for s in batch]
                 bad = sum(int((~np.isfinite(a)).sum()) for v in out.values() for a in (v if isinstance(v, list) else [v]))
                 if bad: raise RuntimeError(f"{bad} non-finite value(s) in batch {b + b0} ({args.store_dtype}): nothing of this batch was stored")
                 if not put(qout, (b + b0, idx, out), state): break
@@ -174,14 +214,16 @@ def main() -> None:
     finally:
         put(qout, None, state); tw.join()
     if state["error"]: raise state["error"]
+    folded = fold_shard(be, [i for g in mine for i in g], [r[0] for r in records], seqs) if args.structures and be.fold is not None else None
     n = sum(chunk["rows"] for chunk in map(store.chunk_meta, store.chunks(d)))
     gpu = None
     if spec["family"] != "fake" and getattr(device, "type", "") == "cuda":
         import torch
         gpu = dict(name=torch.cuda.get_device_name(0), peak_gb=round(torch.cuda.max_memory_allocated() / 1073741824, 2))
-    marker = dict(cfg, proteins=n, batches=len(mine), chunks=state["chunks"], dim=be.dim, compute_dtype=be.dtype, truncated=sum(lens[i] < full[i] for g in mine for i in g), weights_sha256=rec, gpu=gpu, elapsed_s=round(time.time() - t0, 1), finished=f"{datetime.datetime.now():%F %T}")
+    marker = dict(cfg, proteins=n, batches=len(mine), chunks=state["chunks"], dim=be.dim, compute_dtype=be.dtype, truncated=sum(lens[i] < full[i] for g in mine for i in g), weights_sha256=rec, structures=folded, gpu=gpu, elapsed_s=round(time.time() - t0, 1), finished=f"{datetime.datetime.now():%F %T}")
     tmp = Path(f"{args.done}.tmp"); tmp.write_text(json.dumps(marker, indent=1)); tmp.replace(args.done)
-    log(f"{spec['name']} shard {args.shard}/{args.shards}: {n:,} proteins in {state['chunks']} chunk(s), layers {layers}, {pools[layers[-1]]}, {args.store_dtype}" + (f", gpu peak {gpu['peak_gb']} GB" if gpu else ""))
+    log(f"{spec['name']} shard {args.shard}/{args.shards}: {n:,} proteins in {state['chunks']} chunk(s), layers {layers}, {pools[layers[-1]]}, {args.store_dtype}" + (", logits" if vocab else "") + (", sequence" if args.sequence else "") + (f", gpu peak {gpu['peak_gb']} GB" if gpu else ""))
+    if folded: log(f"structures in {folded['dir']}: {folded['written']} written, {folded['present']} already there, {len(folded['failed'])} failed")
     log(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} | elapsed {time.time() - t0:.1f} s | max RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1048576:.2f} GB")
 if __name__ == "__main__":
     main()

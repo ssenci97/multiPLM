@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOLS_TSV = Path(os.environ.get("MP_TOOLS_TSV") or ROOT / "configs" / "tools.tsv")
 FAMILY_MODULE = dict(esm2="esm2", esm3="esm3", esmc="esmc", esmc6b="esmc", prott5="t5", prostt5="t5", fake="fake")
 POOLINGS = ("mean", "tokens")
+LOGIT_COLS = dict(esm2=33, esm3=33, esmc=33, esmc6b=33, fake=20)
+FOLDS = ("esm3", "fake")
 CHUNK = 1 << 24
 ###################################### HELPER_FUNCTIONS
 def registry(path: Path = None) -> dict[str, dict]:
@@ -119,7 +121,7 @@ def load_backend(name: str, models_dir: Path, device: object, dtype: str) -> Sim
         dtype (str): auto, fp32, fp16 or bf16.
 
     Returns:
-        SimpleNamespace: dim, n_layers, max_length, dtype, one_at_a_time and residues(seqs, layers) -> {layer: [L x dim arrays]}.
+        SimpleNamespace: dim, n_layers, max_length, dtype, one_at_a_time, vocab (logit columns, None without LM head), fold(seq, path, seed, steps) (None without structure track) and residues(seqs, layers, logits) -> ({layer: [L x dim arrays]}, [L x vocab arrays] or None).
     """
     spec = registry()[name]
     mod = importlib.import_module(f"backends.{FAMILY_MODULE[spec['family']]}")

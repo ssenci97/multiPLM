@@ -216,7 +216,7 @@ def main() -> None:
             t = agg["throughput"].setdefault(b, dict(proteins=0, gpu_s=0.0, shards=0))
             for sh in prov["shards"]: t["proteins"] += sh["proteins"]; t["gpu_s"] += sh["elapsed_s"]; t["shards"] += 1
         if not idx: continue
-        keys = sorted(json.loads(next(iter(idx.values())).read_text())["keys"])
+        keys = sorted(k for k in json.loads(next(iter(idx.values())).read_text())["keys"] if k.startswith("layer_"))
         means = sorted((k for k in keys if k.endswith("/mean")), key=layer_of)
         if means:
             stats, cent, row_len = norm_stats(b, idx, means[-1], lens); agg["backends"][b] = stats

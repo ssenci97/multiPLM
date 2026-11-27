@@ -23,6 +23,10 @@ embed:
   size_warn_gb: 50
   store_dtype: float32
   verify_weights: full
+  logits: false
+  sequence: false
+  structures: false
+  structure_steps: 8
 gui_serve:
   host: 127.0.0.1
   port: 8000

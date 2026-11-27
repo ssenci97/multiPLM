@@ -1,4 +1,4 @@
-"""safetensors embedding storage: atomic shard chunks, streaming merge into one file or row parts with index and id sidecar, lazy reads (keys layer_<k>/mean, layer_<k>/tokens + token_offsets, lengths, truncated)."""
+"""safetensors embedding storage: atomic shard chunks, streaming merge into one file or row parts with index and id sidecar, lazy reads (keys layer_<k>/mean, layer_<k>/tokens, logits/tokens, sequence/tokens + token_offsets, lengths, truncated)."""
 ###################################### DEPENDENCIES_AND_CONSTANTS
 import json
 import os
@@ -10,6 +10,7 @@ from safetensors.numpy import save_file
 PREFIX, SUFFIX, ALIGN = "chunk_", ".safetensors", 8
 DTYPES = dict(float32=(np.float32, "F32"), float16=(np.float16, "F16"))
 ST_DTYPES = dict(F32=np.float32, F16=np.float16, I32=np.int32, I64=np.int64, U8=np.uint8)
+LOGITS, SEQUENCE = "logits/tokens", "sequence/tokens"
 ###################################### HELPER_FUNCTIONS
 def key(layer: int, pooling: str) -> str:
     """Tensor key of one layer and pooling."""
@@ -147,6 +148,12 @@ def read_rows(index_path: Path, rows: list[int], k: str) -> list[np.ndarray]:
                 o = f.get_slice("token_offsets")[lr:lr + 2]; out.append(f.get_slice(k)[int(o[0]):int(o[1])])
             else: out.append(f.get_slice(k)[lr:lr + 1][0])
     return out
+def read_sequence(index_path: Path, rows: list[int]) -> list[str]:
+    """Residues stored with the tensors (sequence/tokens, uint8 ASCII) of selected proteins, aligned with every */tokens key."""
+    return [a.tobytes().decode("ascii") for a in read_rows(index_path, rows, SEQUENCE)]
+def encode_sequence(seq: str) -> np.ndarray:
+    """One uint8 ASCII code per residue."""
+    return np.frombuffer(seq.encode("ascii"), dtype=np.uint8).copy()
 def iter_blocks(index_path: Path, k: str, block: int = 4096) -> object:
     """Yield (first row, block of vectors) of a mean key over every part."""
     index = json.loads(Path(index_path).read_text())

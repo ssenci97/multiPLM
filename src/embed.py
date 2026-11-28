@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Embed one shard of a validated FASTA with one backend into atomic safetensors chunk files (embeddings, optionally logits and the residues), resuming from the last complete chunk; optionally fold the shard into PDB files."""
+"""Embed one shard of a validated FASTA with one backend into atomic safetensors chunk files (embeddings, optionally logits and the residues), resuming from the last complete chunk; optionally fold the shard into PDB files. A protein that runs the GPU out of memory is skipped and recorded (failed.json, done marker), never fatal for the shard."""
 ###################################### DEPENDENCIES_AND_CONSTANTS
 import argparse
 import datetime
@@ -40,6 +40,7 @@ LOGITS = False
 SEQUENCE = False
 STRUCTURES = False
 STRUCTURE_STEPS = 8
+STRUCTURE_MAX_LENGTH = 1500
 random.seed(SEED)
 np.random.seed(SEED)
 ###################################### CONFIG_AND_PARSER
@@ -65,11 +66,12 @@ parser.add_argument("--logits", action=argparse.BooleanOptionalAction, default=L
 parser.add_argument("--sequence", action=argparse.BooleanOptionalAction, default=SEQUENCE, help="Store the embedded residues (sequence/tokens, uint8 ASCII) aligned with the residue tensors")
 parser.add_argument("--structures", action=argparse.BooleanOptionalAction, default=STRUCTURES, help="Write one PDB per protein into --structure_dir; skipped for backends without structure track")
 parser.add_argument("--structure_steps", type=int, default=STRUCTURE_STEPS, help="Decoding steps of the structure generation")
+parser.add_argument("--structure_max_length", type=int, default=STRUCTURE_MAX_LENGTH, help="Fold only sequences up to this many residues; longer ones are skipped and recorded (0: no cap)")
 parser.add_argument("--structure_dir", type=str, default=None, help="Folder of the PDB files of this sample")
 parser.add_argument("--yaml-in", nargs="?", const=YAML_PATH, default=YAML_PATH)
 parser.add_argument("--yaml-out", nargs="?", const=YAML_PATH, default=None)
 cli_preview, _ = parser.parse_known_args()
-params = dict(models_dir=MODELS_DIR, batch_tokens=BATCH_TOKENS, max_length=MAX_LENGTH, dtype=DTYPE, layers=LAYERS, pooling=POOLING, store_dtype=STORE_DTYPE, flush_proteins=FLUSH_PROTEINS, flush_mb=FLUSH_MB, allow_cpu=ALLOW_CPU, verify_weights=VERIFY_WEIGHTS, logits=LOGITS, sequence=SEQUENCE, structures=STRUCTURES, structure_steps=STRUCTURE_STEPS)
+params = dict(models_dir=MODELS_DIR, batch_tokens=BATCH_TOKENS, max_length=MAX_LENGTH, dtype=DTYPE, layers=LAYERS, pooling=POOLING, store_dtype=STORE_DTYPE, flush_proteins=FLUSH_PROTEINS, flush_mb=FLUSH_MB, allow_cpu=ALLOW_CPU, verify_weights=VERIFY_WEIGHTS, logits=LOGITS, sequence=SEQUENCE, structures=STRUCTURES, structure_steps=STRUCTURE_STEPS, structure_max_length=STRUCTURE_MAX_LENGTH)
 if cli_preview.yaml_in and Path(cli_preview.yaml_in).exists():
     config_data = yaml.safe_load(Path(cli_preview.yaml_in).read_text()) or {}
     params.update({k: v for k, v in (config_data.get(SCRIPT_KEY) or {}).items() if k in params})
@@ -105,11 +107,21 @@ def pick_device(family: str) -> object:
 def settings(spec: dict, input_sha: str, layers: list[int], pools: dict, compute_dtype: str, vocab: list[str] | None) -> dict:
     """Everything that changes the bytes of a shard, including the precision actually used and the logit columns; a chunk folder written with other settings is discarded."""
     return dict(backend=spec["name"], revision=spec["commit"], input_sha256=input_sha, shard=args.shard, shards=args.shards, layers=layers, pooling={str(k): v for k, v in pools.items()}, store_dtype=args.store_dtype, max_length=args.max_length, batch_tokens=args.batch_tokens, dtype=args.dtype, compute_dtype=compute_dtype, logits=vocab is not None, logits_vocab=vocab, sequence=args.sequence)
+def is_oom(e: Exception) -> bool:
+    """True for a CUDA out-of-memory error (torch.OutOfMemoryError, or the RuntimeError of older torch)."""
+    return type(e).__name__ == "OutOfMemoryError" or "out of memory" in str(e).lower()
+def free_gpu() -> None:
+    """Return the CUDA cache after a caught failure (called outside the except block, so the traceback no longer holds the tensors)."""
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available(): torch.cuda.empty_cache()
+def save_failed(p: Path, failed: dict) -> None:
+    """Write the ids skipped by the embedding with their reason, atomically."""
+    tmp = p.with_name(p.name + ".tmp"); tmp.write_text(json.dumps(failed, indent=1)); tmp.replace(p)
 def safe_name(rid: str) -> str:
     """File name of a FASTA id (characters other than letters, digits, '.', '_' and '-' become '_')."""
     return re.sub(r"[^A-Za-z0-9._-]", "_", rid)
 def fold_shard(be: object, rows: list[int], ids: list[str], seqs: list[str]) -> dict:
-    """Write <structure_dir>/<id>.pdb for the shard's proteins, skipping files already there, seeded per protein so shards and reruns agree.
+    """Write <structure_dir>/<id>.pdb for the shard's proteins, skipping files already there and sequences above structure_max_length, seeded per protein so shards and reruns agree; the CUDA cache is freed after every failure.
 
     Args:
         be (object): Backend handle with fold.
@@ -118,15 +130,18 @@ def fold_shard(be: object, rows: list[int], ids: list[str], seqs: list[str]) -> 
         seqs (list[str]): Embedded (possibly truncated) sequences of every record.
 
     Returns:
-        dict: Folder, steps, written, already present and failed ids with their error.
+        dict: Folder, steps, length cap, written, already present, skipped (too long) and failed ids with their reason.
     """
     d = Path(args.structure_dir); d.mkdir(parents=True, exist_ok=True)
-    out = dict(dir=str(d), steps=args.structure_steps, written=0, present=0, failed={})
+    out = dict(dir=str(d), steps=args.structure_steps, max_length=args.structure_max_length, written=0, present=0, skipped={}, failed={})
     for i in tqdm(rows, desc="fold", mininterval=30):
         p = d / f"{safe_name(ids[i])}.pdb"
         if p.is_file(): out["present"] += 1; continue
-        try: be.fold(seqs[i], p, SEED ^ zlib.crc32(ids[i].encode()), args.structure_steps); out["written"] += 1
+        if args.structure_max_length and len(seqs[i]) > args.structure_max_length:
+            out["skipped"][ids[i]] = f"{len(seqs[i])} residues > structure_max_length {args.structure_max_length}"; log(f"!! structure of {ids[i]} skipped: {out['skipped'][ids[i]]}"); continue
+        try: be.fold(seqs[i], p, SEED ^ zlib.crc32(ids[i].encode()), args.structure_steps); out["written"] += 1; continue
         except Exception as e: out["failed"][ids[i]] = str(e)[:300]; log(f"!! structure of {ids[i]} failed: {e}")
+        free_gpu()
     return out
 def put(q: queue.Queue, item: object, state: dict) -> bool:
     """Hand an item to the writer without blocking forever: gives up (False) once the writer has failed."""
@@ -191,17 +206,29 @@ def main() -> None:
     order = sorted(range(len(seqs)), key=lambda i: (lens[i], i))
     mine = shard_batches(batches(order, lens, args.batch_tokens, be.one_at_a_time), args.shard, args.shards)
     j, b0 = store.resume_batch(d)
+    ids, failed_p = [r[0] for r in records], d / "failed.json"
+    failed = json.loads(failed_p.read_text()) if failed_p.is_file() else {}
     if b0: log(f"resuming shard {args.shard}/{args.shards}: {b0}/{len(mine)} batches already in {j} chunk(s)")
     np_dt = store.DTYPES[args.store_dtype][0]
     qin, qout, state = queue.Queue(QUEUE_DEPTH), queue.Queue(QUEUE_DEPTH), dict(chunks=j, error=None)
     tr = threading.Thread(target=reader, args=(mine[b0:], seqs, qin), daemon=True)
-    tw = threading.Thread(target=writer, args=(d, j, qout, [r[0] for r in records], lens, full, state), daemon=True)
+    tw = threading.Thread(target=writer, args=(d, j, qout, ids, lens, full, state), daemon=True)
     tr.start(); tw.start(); done_proteins = sum(len(g) for g in mine[:b0])
     try:
         with tqdm(total=sum(len(g) for g in mine), initial=done_proteins, desc=f"{spec['name']} shard {args.shard}/{args.shards}", mininterval=30) as bar:
             while (item := qin.get()) is not None:
                 b, idx, batch = item
-                res, lg = be.residues(batch, layers, logits=vocab is not None); out = {}
+                try: res, lg = be.residues(batch, layers, logits=vocab is not None)
+                except Exception as e:
+                    if not is_oom(e): raise
+                    res, why = None, str(e)[:200]
+                if res is None:
+                    free_gpu(); failed.update({ids[i]: f"CUDA out of memory at {lens[i]} residues: {why}" for i in idx}); save_failed(failed_p, failed)
+                    log(f"!! not embedded (CUDA out of memory, recorded in {failed_p.name} and the done marker): {', '.join(f'{ids[i]} ({lens[i]} aa)' for i in idx)}"); bar.update(len(idx)); continue
+                if any(ids[i] in failed for i in idx):
+                    for i in idx: failed.pop(ids[i], None)
+                    save_failed(failed_p, failed)
+                out = {}
                 for k in layers:
                     if "mean" in pools[k]: out[store.key(k, "mean")] = np.stack([m.mean(0) for m in res[k]]).astype(np_dt)
                     if "tokens" in pools[k]: out[store.key(k, "tokens")] = [m.astype(np_dt) for m in res[k]]
@@ -214,16 +241,17 @@ def main() -> None:
     finally:
         put(qout, None, state); tw.join()
     if state["error"]: raise state["error"]
-    folded = fold_shard(be, [i for g in mine for i in g], [r[0] for r in records], seqs) if args.structures and be.fold is not None else None
+    folded = fold_shard(be, [i for g in mine for i in g], ids, seqs) if args.structures and be.fold is not None else None
     n = sum(chunk["rows"] for chunk in map(store.chunk_meta, store.chunks(d)))
     gpu = None
     if spec["family"] != "fake" and getattr(device, "type", "") == "cuda":
         import torch
         gpu = dict(name=torch.cuda.get_device_name(0), peak_gb=round(torch.cuda.max_memory_allocated() / 1073741824, 2))
-    marker = dict(cfg, proteins=n, batches=len(mine), chunks=state["chunks"], dim=be.dim, compute_dtype=be.dtype, last_layer=LAST_LAYER.get(spec["family"], ""), truncated=sum(lens[i] < full[i] for g in mine for i in g), weights_sha256=rec, structures=folded, gpu=gpu, elapsed_s=round(time.time() - t0, 1), finished=f"{datetime.datetime.now():%F %T}")
+    marker = dict(cfg, proteins=n, batches=len(mine), chunks=state["chunks"], dim=be.dim, compute_dtype=be.dtype, last_layer=LAST_LAYER.get(spec["family"], ""), truncated=sum(lens[i] < full[i] for g in mine for i in g), failed=failed, weights_sha256=rec, structures=folded, gpu=gpu, elapsed_s=round(time.time() - t0, 1), finished=f"{datetime.datetime.now():%F %T}")
     tmp = Path(f"{args.done}.tmp"); tmp.write_text(json.dumps(marker, indent=1)); tmp.replace(args.done)
     log(f"{spec['name']} shard {args.shard}/{args.shards}: {n:,} proteins in {state['chunks']} chunk(s), layers {layers}, {pools[layers[-1]]}, {args.store_dtype}" + (", logits" if vocab else "") + (", sequence" if args.sequence else "") + (f", gpu peak {gpu['peak_gb']} GB" if gpu else ""))
-    if folded: log(f"structures in {folded['dir']}: {folded['written']} written, {folded['present']} already there, {len(folded['failed'])} failed")
+    if failed: log(f"!! {len(failed)} protein(s) not embedded (listed in the done marker under 'failed'): {', '.join(failed)}")
+    if folded: log(f"structures in {folded['dir']}: {folded['written']} written, {folded['present']} already there, {len(folded['skipped'])} skipped (> {folded['max_length']} residues), {len(folded['failed'])} failed")
     log(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} | elapsed {time.time() - t0:.1f} s | max RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1048576:.2f} GB")
 if __name__ == "__main__":
     main()

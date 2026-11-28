@@ -142,3 +142,28 @@ def test_structures_need_a_folder(world):
     tmp, _ = world
     r = shard(world, tmp / "g", 1, 1, extra=["--structures"])
     assert r.returncode != 0 and "--structure_dir" in r.stderr
+
+def test_out_of_memory_protein_is_skipped_recorded_and_merge_runs(world):
+    tmp, _ = world
+    out = tmp / "o"
+    seqs = dict(zip([x[1:] for x in FASTA.split("\n")[0::2]], FASTA.split("\n")[1::2]))
+    lost = sorted(p for p, s in seqs.items() if s.startswith("MKVLAGHWYR"))
+    for k in (1, 2):
+        r = shard(world, out, k, 2, MP_FAKE_OOM="MKVLAGHWYR")
+        assert r.returncode == 0 and "not embedded (CUDA out of memory" in r.stdout, r.stdout + r.stderr
+    marks = [json.loads((out / f"shard_{k}.done.json").read_text()) for k in (1, 2)]
+    assert sorted(i for m in marks for i in m["failed"]) == lost and all("out of memory" in v for m in marks for v in m["failed"].values())
+    idx = merged(world, out, 2)
+    ids, prov = json.loads((idx.parent / "s.ids.json").read_text()), json.loads((idx.parent / "s.json").read_text())
+    assert sorted(prov["failed"]) == lost and sorted(ids) == sorted(set(seqs) - set(lost)) and prov["n"] == len(ids) == 23 - len(lost)
+    keep = sorted(ids, key=ids.get)
+    assert [len(m) for m in store.read_rows(idx, [ids[p] for p in keep], "layer_3/tokens")] == [len(seqs[p]) for p in keep]
+
+def test_structures_above_the_length_cap_are_skipped_and_recorded(world):
+    tmp, _ = world
+    out, pdb = tmp / "cap", tmp / "pdbcap"
+    for k in (1, 2): assert shard(world, out, k, 2, extra=["--structures", "--structure_dir", str(pdb), "--structure_max_length", "12"]).returncode == 0
+    seqs = dict(zip([x[1:] for x in FASTA.split("\n")[0::2]], FASTA.split("\n")[1::2]))
+    prov = json.loads((merged(world, out, 2).parent / "s.json").read_text())["structures"]
+    assert prov["max_length"] == 12 and sorted(prov["skipped"]) == sorted(p for p, s in seqs.items() if len(s) > 12)
+    assert sorted(p.stem for p in pdb.glob("*.pdb")) == sorted(p for p, s in seqs.items() if len(s) <= 12) and prov["written"] == len(list(pdb.glob("*.pdb")))

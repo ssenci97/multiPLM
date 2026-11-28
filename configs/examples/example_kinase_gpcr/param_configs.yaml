@@ -27,6 +27,7 @@ embed:
   sequence: false
   structures: false
   structure_steps: 8
+  structure_max_length: 1500
 gui_serve:
   host: 127.0.0.1
   port: 8000

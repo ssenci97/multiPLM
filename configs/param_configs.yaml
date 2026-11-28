@@ -33,6 +33,7 @@ embed:
   sequence: false
   structures: false
   structure_steps: 8
+  structure_max_length: 1500
 merge:
   max_part_gb: 20.0
   keep_chunks: false

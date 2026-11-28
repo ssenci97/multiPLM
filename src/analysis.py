@@ -62,6 +62,7 @@ def validate_params(params: dict, root: str) -> list[str]:
     if e.get("logits") and fams and not fams & set(LOGIT_COLS): errs.append("param_configs.yaml embed.logits: no listed backend has an LM head (ProtT5/ProstT5 are encoder only)")
     if e.get("structures") and fams and not fams & set(FOLDS): errs.append("param_configs.yaml embed.structures: only esm3_sm_open_v1 generates structures")
     if not isinstance(e.get("structure_steps", 8), int) or e.get("structure_steps", 8) < 1: errs.append("param_configs.yaml embed.structure_steps: a positive integer")
+    if not isinstance(e.get("structure_max_length", 1500), int) or e.get("structure_max_length", 1500) < 0: errs.append("param_configs.yaml embed.structure_max_length: 0 (no cap) or a positive integer")
     return errs
 def uniprot_file(root: str, sid: str, text: str, reviewed: bool) -> str:
     """Path of the prefetched FASTA of one sample (data/uniprot/<sample>/<key of the exact query>.fasta), shared with src/prefetch.py."""

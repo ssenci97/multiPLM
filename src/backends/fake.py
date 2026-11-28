@@ -1,4 +1,4 @@
-"""Fake backend for tests (numpy only, no GPU): deterministic residue vectors and logits, and a one-atom-per-residue PDB as structure; MP_FAKE_FAIL_AFTER=n raises on call n+1, MP_FAKE_NAN=1 returns NaN, MP_FAKE_DIM reports another dimension, MP_FAKE_FOLD_FAIL=<id prefix> fails folding of matching sequences."""
+"""Fake backend for tests (numpy only, no GPU): deterministic residue vectors and logits, and a one-atom-per-residue PDB as structure; MP_FAKE_FAIL_AFTER=n raises on call n+1, MP_FAKE_NAN=1 returns NaN, MP_FAKE_DIM reports another dimension, MP_FAKE_FOLD_FAIL=<prefix> fails folding of matching sequences, MP_FAKE_OOM=<prefix> raises OutOfMemoryError (as torch's) on a batch holding a matching sequence."""
 ###################################### DEPENDENCIES_AND_CONSTANTS
 import os
 from pathlib import Path
@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import numpy as np
 CALLS = {"n": 0}
 VOCAB = list("ACDEFGHIKLMNPQRSTVWY")
+class OutOfMemoryError(RuntimeError):
+    """Stand-in for torch.OutOfMemoryError (same class name)."""
 ###################################### HELPER_FUNCTIONS
 def load(spec: dict, files: Path, device: object, dtype: str) -> SimpleNamespace:
     """Return a backend whose residue vectors, logits and structures are fixed functions of the sequence."""
@@ -14,6 +16,8 @@ def load(spec: dict, files: Path, device: object, dtype: str) -> SimpleNamespace
         """Residue matrices and logits; raises after MP_FAKE_FAIL_AFTER calls."""
         CALLS["n"] += 1
         if fail and CALLS["n"] > fail: raise RuntimeError("fake backend: simulated kill")
+        oom = os.environ.get("MP_FAKE_OOM")
+        if oom and any(s.startswith(oom) for s in seqs): raise OutOfMemoryError("fake backend: simulated CUDA out of memory")
         reps = {k: [np.array([[np.nan if nan else (ord(c) * (j + 1) + d * k) % 97 / 97.0 for d in range(dim)] for j, c in enumerate(s)], dtype=np.float32) for s in seqs] for k in layers}
         return reps, [np.array([[float(c == a) - j / 100.0 for a in VOCAB] for j, c in enumerate(s)], dtype=np.float32) for s in seqs] if logits else None
     def fold(seq: str, path: Path, seed: int, steps: int) -> None:

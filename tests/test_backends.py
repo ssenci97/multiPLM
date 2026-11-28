@@ -89,3 +89,4 @@ def test_logits_and_structures_need_a_capable_backend(tmp_path):
     assert check(backends=["prott5_xl_half"], logits=True) and check(backends=["esmc_300m"], structures=True)
     assert not check(backends=["prott5_xl_half", "esm2_t6_8M"], logits=True) and not check(backends=["esm3_sm_open_v1"], structures=True, logits=True)
     assert check(backends=["esm3_sm_open_v1"], structure_steps=0)
+    assert check(backends=["esm3_sm_open_v1"], structure_max_length=-1) and not check(backends=["esm3_sm_open_v1"], structure_max_length=0)

@@ -30,7 +30,7 @@ WRAPPER = Path(__file__).resolve().parent / "intrinsic_dim.py"
 PCA = dict(enabled=False, per_sample_cap=1000, hex_bins=30, per_sample_pca=False, max_components=50)
 EMBED2D = dict(enabled=False, max_points=1000, tsne=True, umap=True)
 EMBED2D_WRAPPER = Path(__file__).resolve().parent / "embed2d.py"
-EMBED_COLS = ["sample_id", "backend", "proteins", "dim", "keys", "store_dtype", "compute_dtype", "truncated", "files", "revision", "input_sha256"]
+EMBED_COLS = ["sample_id", "backend", "proteins", "dim", "keys", "store_dtype", "compute_dtype", "truncated", "failed", "files", "revision", "input_sha256"]
 SAMPLE_COLS = ["sample_id", "records", "kept", "invalid", "source", "uniprot_release", "fasta_sha256"]
 ID_COLS = ["backend", "key", "layer", "pooling", "sample", "points", "d", "error", "dropped", "dropped_warning", "metric", "stratified_tokens", "proteins_used"]
 ###################################### CONFIG_AND_PARSER
@@ -212,7 +212,7 @@ def main() -> None:
             s, prov = prov_p.stem, json.loads(prov_p.read_text())
             index = json.loads((b_dir / f"{s}.index.json").read_text()); idx[s] = b_dir / f"{s}.index.json"
             if agg["samples"].get(s): agg["samples"][s].setdefault("embedded", {})[b] = index["n"]
-            rows.append(dict(sample_id=s, backend=b, proteins=index["n"], dim=prov["dim"], keys=",".join(index["keys"]), store_dtype=prov["store_dtype"], compute_dtype=prov["compute_dtype"], truncated=prov["truncated"], files=len(index["parts"]), revision=prov["revision"], input_sha256=prov["input_sha256"]))
+            rows.append(dict(sample_id=s, backend=b, proteins=index["n"], dim=prov["dim"], keys=",".join(index["keys"]), store_dtype=prov["store_dtype"], compute_dtype=prov["compute_dtype"], truncated=prov["truncated"], failed=len(prov.get("failed") or {}), files=len(index["parts"]), revision=prov["revision"], input_sha256=prov["input_sha256"]))
             t = agg["throughput"].setdefault(b, dict(proteins=0, gpu_s=0.0, shards=0))
             for sh in prov["shards"]: t["proteins"] += sh["proteins"]; t["gpu_s"] += sh["elapsed_s"]; t["shards"] += 1
         if not idx: continue

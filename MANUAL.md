@@ -19,7 +19,7 @@ Pins come from `configs/tools.tsv`. Revisions and sizes were read from the Huggi
 | Backend | Env | Weights (pinned revision) | Size | Dim | Layers | Partition |
 |---|---|---|---|---|---|---|
 | `esm2_t6_8M` … `esm2_t36_3B` | `esm-fair` | fair-esm URLs (code `0b59d87…`); bytes pinned by `configs/checksums/` after the first download | 0.03–5.7 GB | 320–2560 | 6–36, all | GPU |
-| `esm3_sm_open_v1` | `esm-evo` | `biohub/esm3-sm-open-v1@47f0545…` | 5.5 GB | 1536 | 48, **last only** | GPU |
+| `esm3_sm_open_v1` | `esm-evo` | `biohub/esm3-sm-open-v1@47f0545…` | 5.5 GB | 1536 | 48, all | GPU |
 | `esmc_300m` / `esmc_600m` | `esm-evo` | `biohub/esmc-300m-2024-12@7f10b20…` / `esmc-600m-2024-12@e4d83bc…` | 1.33 / 2.3 GB | 960 / 1152 | 30 / 36, all | GPU |
 | `esmc_6b` | `esm-evo` | `biohub/ESMC-6B@9460559…` (fp32 safetensors, loaded shard by shard) | 25.4 GB | 2560 | 80, all | DGX |
 | `prott5_xl_half` | `mp` | `Rostlab/prot_t5_xl_half_uniref50-enc@94a6abc…` | 2.42 GB | 1024 | 24, all | GPU |
@@ -27,12 +27,12 @@ Pins come from `configs/tools.tsv`. Revisions and sizes were read from the Huggi
 
 | Convention | Rule |
 |---|---|
-| Layer numbers | `1..n` are the outputs of blocks 1..n; `-1` = `n`. Layer `n` is what each library returns as its final representation: ESM2 after the final layer norm, ESMC after `transformer.norm`, T5 `last_hidden_state` after the final layer norm, but **ESM3 before its final norm** (esm 3.2.1 passes the pre-norm output as `embeddings`). Lower layers are raw block outputs. `'all'` = 1..n. ESM3's public forward returns only its final embeddings |
+| Layer numbers | `1..n` are the outputs of blocks 1..n; `-1` = `n`. Layer `n` is what each library returns as its final representation: ESM2 after the final layer norm, ESMC after `transformer.norm`, T5 `last_hidden_state` after the final layer norm, but **ESM3 before its final norm** (at the pinned esm v3.2.1, `TransformerStack.forward` returns `norm(x), x` and `ESM3.forward` passes `x` as `embeddings`, read in the source on 2026-11-28; the heads and logits use `norm(x)`). Lower layers are raw block outputs. `'all'` = 1..n for every backend. ESM3's forward returns only its final embeddings, so layers 1..n-1 are read with forward hooks on `model.transformer.blocks[k-1]`. The header metadata `last_layer` states which case applies |
 | Residues kept | Only real residues; special tokens and padding are removed for every backend. ESM2, ESMC, ESM3: BOS (`<cls>`) and EOS dropped. ProtT5: the trailing `</s>` dropped (sequences are space-separated, U/Z/O/B → X). ProstT5: the `<AA2fold>` prefix (amino-acid → 3Di direction) and `</s>` dropped; inputs are upper-case amino acids (lower case would mean 3Di) |
 | Mean | `pooling: mean` = masked mean over those real residues. `tokens` = the residue matrix, written chunk by chunk and never held whole in RAM. Both can be asked for |
 | Length | ESM2 is truncated to its first 1022 residues: ESM2 uses rotary positions, so this is its training crop (1024 tokens), not a hard limit; a truncated protein's mean covers only those residues. The others are cut only at `embed.max_length`. `lengths` keeps the original length and `truncated` flags the protein. Proteins sharing a 1022-residue prefix get identical ESM2 vectors (§12, duplicates) |
 | Precision | compute `dtype: auto` = bf16 where the GPU supports it natively (A100/H100; emulated bf16 on V100 is not used), else fp32 (ESMC; ESM3 through autocast); fp16 for T5 on GPU; fp32 on CPU. Stored as `store_dtype` float32 (default) or float16 |
-| Last-layer jump | for ESM2, ESMC and T5 the last layer is LayerNorm-ed and the others are not; LayerNorm acts per vector, so norms, neighbourhoods, TWO-NN d and PCA can change abruptly at the last layer. Read that step as a normalisation effect, not biology |
+| Last-layer jump | for ESM2, ESMC and T5 the last layer is LayerNorm-ed and the others are not; LayerNorm acts per vector, so norms, neighbourhoods, TWO-NN d and PCA can change abruptly at the last layer. Read that step as a normalisation effect, not biology. ESM3 has no such jump: all 48 layers are raw block outputs |
 | Local weights only | No API (Forge/Biohub) backend. If one is ever added, it must be an explicit opt-in backend, flagged non-reproducible in the provenance, and never used by an example. Only `esm3-sm-open-v1` has downloadable ESM3 weights |
 
 ## 3. Requirements
@@ -150,7 +150,7 @@ results/<analysis>/
 | Item | Content |
 |---|---|
 | Tensors | `layer_<k>/mean` (proteins × dim); `layer_<k>/tokens` (residues × dim), where protein i's rows are `token_offsets[i]:token_offsets[i+1]`; optional `logits/tokens` (residues × vocab, columns named by `logits_vocab` in the metadata) and `sequence/tokens` (residues, uint8 ASCII) on the same offsets; `lengths` (original lengths); `truncated` |
-| Header metadata | sample, backend, revision, input sha256, layers, pooling, store and compute dtype, max length, row range |
+| Header metadata | sample, backend, revision, input sha256, layers, pooling, store and compute dtype, max length, row range, `last_layer` (whether layer n is before or after the final norm, §2) |
 | `<s>.index.json` | number of proteins, keys (dtype, shape per row, per protein or per residue), parts with row ranges, metadata |
 | `<s>.ids.json` | `{protein id: row}`. **Rows are not in FASTA order** (length-sorted batches dealt to shards); always map ids through this file |
 | `<s>.json` | provenance: everything above plus the sha256 of every weight file, shards (proteins, chunks, time, GPU), truncation count, `logits_vocab` and structure counts (written, already present, failed ids) |
@@ -248,7 +248,7 @@ The user approved these asks (2026-11-14). After the first runs, memory and time
 | `example_chaperones` UniProt sizes (real download, 2026-11-15, release 2026_04) | sHSP 381, HSP70 319, HSP90 101 entries; lengths 20–1002 residues, so `prepare` (50–1022) drops 3 short fragments and ESM2 would truncate none; exact duplicate copies of a sequence before dedup: sHSP 87, HSP70 14, HSP90 3 (MMseqs2 at 95 % identity was not run on them). Pfam names in the UniProt records: PF00011 HSP20, PF00012 HSP70, PF00183 HSP90 |
 | Example dry runs (scratch copy) | `example_toy`: 8 jobs would run (1 weights, 2 prepare, 2 embed, 2 merge, 1 summary), estimate < 0.001 GB. `example_chaperones` (console, real UniProt files): 14 jobs (1 weights, 3 prepare, 3 dedup, 3 embed, 3 merge, 1 summary), 0.093 GB, 801 proteins. `example_kinase_gpcr`: 15 jobs (2 weights, 2 prepare, 2 dedup, 4 embed, 4 merge, 1 summary), 0.062 GB; ESM2 sees 171 018 kinase residues against 194 473 for ESMC because of its 1022-residue truncation |
 | **Verified 2026-11-15** | image built from the lock files on the workstation (12.4 GB, digest in `containers/images.env`) and pulled as a 3.6 GB `.sif` on the cluster; smoke test of torch 2.4.1+cu121, esm-evo, esm-fair, MMseqs2 and DADApy 0.3.4 on a THIN node; `--nv` on a DGX A100-SXM4-40GB (CUDA 12.1, bf16 True, access for this account works); the paper benchmarks with the real DADApy (14.05, 2.12, 22.29, 0.05); downloads of the ten pinned weight sets with sha256 recorded in `configs/checksums/`, repeated on the cluster by `src/00_weights_array.sh` (identical checksums); `example_toy` end to end through `pipeline.py` on a DGX A100 (`esmc_300m`, 2 × 5 proteins, dim 960, bf16, no truncation, weight sha256 equal to the tracked reference); `example_kinase_gpcr` end to end (`esm2_t6_8M` fp32 and `esmc_300m` bf16, 2 × 250 Swiss-Prot proteins, MMseqs2 dedup, TWO-NN on all layers: 497 points per backend and layer, d from about 2 to 11; ESM2 truncated 73 of 497 proteins at its 1022-residue limit, ESMC none) |
-| **Not verified** | forward passes of ESM3, ProtT5, ProstT5 and the larger ESM2 sizes; ESMC 6B weights (not downloaded); PCA output and the aggregates were produced but not inspected; the console against the live cluster, including the UniProt download from a login node and a real run of `example_chaperones` (rendered only on the workstation with fake SLURM commands, see above) |
+| **Not verified** | forward passes of ESM3 (including the hooked layers 1..47 added on 2026-11-28), ProtT5, ProstT5 and the larger ESM2 sizes; ESMC 6B weights (not downloaded); PCA output and the aggregates were produced but not inspected; the console against the live cluster, including the UniProt download from a login node and a real run of `example_chaperones` (rendered only on the workstation with fake SLURM commands, see above) |
 
 ## 16. Troubleshooting
 
@@ -260,7 +260,6 @@ The user approved these asks (2026-11-14). After the first runs, memory and time
 | `entries exceed the prefetch.max_entries of …` / `did not announce x-total-results` | the query is larger than the example or sheet allows, or UniProt did not report a count; nothing was saved for that sample → narrow the query (counts drift between UniProt releases) or raise `prefetch.max_entries` |
 | `exceed embed.size_cap_gb` | fewer layers or no tokens, float16, or `--allow-large` |
 | `exceed the hard cap of 100,000 per sample` / `200,000 per analysis` | narrow the query or split the data into several analyses; `--allow-large` cannot override it |
-| `only the last layer` (esm3) | ESM3 exposes only its final embeddings → `layers: [-1]` |
 | `chunk files … do not match the shard markers` | chunks were removed after an earlier merge → delete `<s>.shards/` and rerun |
 | `another analysis has live jobs downloading the same weights` | wait for it, then launch again |
 | TWO-NN `above 10%: unreliable` | many identical vectors (truncation, duplicates) → dedup, raise `max_length`, or read d with care |

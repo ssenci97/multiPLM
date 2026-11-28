@@ -53,7 +53,8 @@ def test_layers_and_pooling_are_validated():
     assert backends.resolve_layers(reg["esm2_t6_8M"], "all") == [1, 2, 3, 4, 5, 6]
     for bad in ([0], [31], [-31]):
         with pytest.raises(ValueError, match="outside"): backends.resolve_layers(reg["esmc_300m"], bad)
-    with pytest.raises(ValueError, match="only the last layer"): backends.resolve_layers(reg["esm3_sm_open_v1"], [10])
+    assert backends.resolve_layers(reg["esm3_sm_open_v1"], [10, -1]) == [10, 48]
+    with pytest.raises(ValueError, match="only the last layer"): backends.resolve_layers(dict(reg["esm3_sm_open_v1"], layers="last"), [10])
     assert backends.poolings(["mean", "tokens"], 5, 30) == ["mean", "tokens"] and backends.poolings({-1: ["tokens"]}, 30, 30) == ["tokens"] and backends.poolings({"5": "tokens"}, 5, 30) == ["tokens"]
     with pytest.raises(ValueError, match="pooling"): backends.poolings(["max"], 1, 30)
 
@@ -72,10 +73,12 @@ def test_prepare_validates_records(tmp_path):
     s = json.loads((tmp_path / "o.json").read_text())
     assert s["kept"] == 2 and s["records"] == 5 and s["status"] == {"invalid:duplicate_id": 1, "invalid:empty": 1, "invalid:letters": 1, "kept": 2}
 
-def test_all_layers_means_last_for_last_layer_only_backends():
-    from backends import registry, resolve_layers
+def test_every_esm_backend_exposes_all_layers():
+    from backends import LAST_LAYER, registry, resolve_layers
     reg = registry(f"{ROOT}/configs/tools.tsv")
-    assert resolve_layers(reg["esm3_sm_open_v1"], "all") == [48] and resolve_layers(reg["esm2_t6_8M"], "all") == list(range(1, 7))
+    assert all(r["layers"] == "all" for r in reg.values()) and set(LAST_LAYER) >= {r["family"] for r in reg.values()}
+    assert resolve_layers(reg["esm3_sm_open_v1"], "all") == list(range(1, 49)) and resolve_layers(reg["esm2_t6_8M"], "all") == list(range(1, 7))
+    assert resolve_layers(dict(reg["esm3_sm_open_v1"], layers="last"), "all") == [48] and "before the final norm" in LAST_LAYER["esm3"]
 
 def test_logits_and_structures_need_a_capable_backend(tmp_path):
     import shutil

@@ -1,4 +1,4 @@
-"""ESM3 backend (EvolutionaryScale esm, esm-evo venv): the locally downloaded esm3-sm-open-v1 weights only, one protein at a time; final-layer residue embeddings and sequence logits (tokenizer columns) with BOS/EOS removed (the forward pass exposes no intermediate layer), and structure-track generation written as PDB. No API (Forge/Biohub) access."""
+"""ESM3 backend (EvolutionaryScale esm, esm-evo venv): the locally downloaded esm3-sm-open-v1 weights only, one protein at a time; residue embeddings of any layer (blocks 1..n-1 through forward hooks on model.transformer.blocks, layer n = output.embeddings, the pre-norm output of block n) and sequence logits (tokenizer columns) with BOS/EOS removed, and structure-track generation written as PDB. No API (Forge/Biohub) access."""
 ###################################### DEPENDENCIES_AND_CONSTANTS
 import os
 from pathlib import Path
@@ -32,16 +32,20 @@ def load(spec: dict, files: Path, device: torch.device, dtype: str) -> SimpleNam
     n = len(model.transformer.blocks)
     v = model.tokenizers.sequence.vocab_size
     def residues(seqs: list[str], layers: list[int], logits: bool = False) -> tuple[dict[int, list[np.ndarray]], list[np.ndarray] | None]:
-        """Final-layer residue matrices, and the residue logits when asked, one protein at a time."""
-        if layers != [n]: raise ValueError(f"esm3 exposes only its last layer ({n}), asked {layers}")
-        reps, lgs = [], []
-        with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=name == "bf16"):
-            for s in seqs:
-                t = model.encode(ESMProtein(sequence=s))
-                out = model(sequence_tokens=t.sequence.unsqueeze(0))
-                reps.append(out.embeddings[0, 1:len(s) + 1].float().cpu().numpy())
-                if logits: lgs.append(out.sequence_logits[0, 1:len(s) + 1, :v].float().cpu().numpy())
-        return {n: reps}, lgs if logits else None
+        """Residue matrices of the requested layers (hooked block outputs, layer n = output.embeddings), and the residue logits when asked, one protein at a time."""
+        got, reps, lgs = {}, {k: [] for k in layers}, []
+        hooks = [model.transformer.blocks[k - 1].register_forward_hook(lambda _m, _i, o, k=k: got.__setitem__(k, o)) for k in layers if k != n]
+        try:
+            with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=name == "bf16"):
+                for s in seqs:
+                    t = model.encode(ESMProtein(sequence=s))
+                    out = model(sequence_tokens=t.sequence.unsqueeze(0))
+                    got[n] = out.embeddings
+                    for k in layers: reps[k].append(got[k][0, 1:len(s) + 1].float().cpu().numpy())
+                    if logits: lgs.append(out.sequence_logits[0, 1:len(s) + 1, :v].float().cpu().numpy())
+        finally:
+            for h in hooks: h.remove()
+        return reps, lgs if logits else None
     def fold(seq: str, path: Path, seed: int, steps: int) -> None:
         """Generate the structure track of one sequence (seeded, fp32) and write it as PDB atomically."""
         torch.manual_seed(seed)

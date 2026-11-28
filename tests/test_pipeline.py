@@ -130,9 +130,9 @@ def test_shards_follow_the_protein_count(repo):
 
 def test_layers_are_validated_against_each_backend(repo):
     ex = repo / "configs" / "examples" / EXAMPLE
-    P = yaml.safe_load((ex / "param_configs.yaml").read_text()); P["embed"]["backends"] = ["esm3_sm_open_v1"]; P["embed"]["layers"] = [10]; (ex / "param_configs.yaml").write_text(yaml.safe_dump(P))
+    P = yaml.safe_load((ex / "param_configs.yaml").read_text()); P["embed"]["backends"] = ["esm3_sm_open_v1"]; P["embed"]["layers"] = [10, 49]; (ex / "param_configs.yaml").write_text(yaml.safe_dump(P))
     _, new, errs = analysis.create("ly", str(repo), str(ex))
-    assert not new and any("only the last layer" in e for e in errs)
+    assert not new and any("49" in e and "outside" in e for e in errs) and not any("only the last layer" in e for e in errs)
     P["embed"]["backends"], P["embed"]["layers"] = ["esm2_t6_8M"], [7]; (ex / "param_configs.yaml").write_text(yaml.safe_dump(P))
     assert any("outside" in e for e in analysis.create("ly", str(repo), str(ex))[2])
 

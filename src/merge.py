@@ -70,6 +70,7 @@ def main() -> None:
     if sum(store.chunk_meta(c)["rows"] for c in tqdm(files, desc="chunk headers", mininterval=30)) != sum(m["proteins"] for m in ms): sys.exit(f"[PYTHON-INFO] !! chunk files of {root} do not match the shard markers (deleted after an earlier merge?): remove {root} and rerun the embed jobs")
     m0 = ms[0]
     meta = dict(sample=args.sample, backend=m0["backend"], revision=m0["revision"], input_sha256=m0["input_sha256"], layers=json.dumps(m0["layers"]), pooling=json.dumps(m0["pooling"]), store_dtype=m0["store_dtype"], compute_dtype=m0["compute_dtype"], max_length=m0["max_length"], mean="masked mean over real residues (special tokens and padding excluded)")
+    if m0.get("last_layer"): meta.update(last_layer=f"layer n (-1) is {m0['last_layer']}; layers 1..n-1 are raw block outputs")
     if m0.get("logits"): meta.update(logits_vocab=json.dumps(m0["logits_vocab"]), logits="residue logits of the LM head, one column per logits_vocab token, special tokens and padding excluded")
     if m0.get("sequence"): meta.update(sequence="embedded residues as uint8 ASCII, row i aligned with row i of every */tokens key (read with store.read_sequence)")
     index = store.merge(files, out, args.sample, int(args.max_part_gb * 1e9), meta)

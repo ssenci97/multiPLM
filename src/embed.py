@@ -19,7 +19,7 @@ import numpy as np
 from tqdm import tqdm
 import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from backends import batches, load_backend, model_dir, poolings, registry, resolve_layers, shard_batches, verify
+from backends import LAST_LAYER, batches, load_backend, model_dir, poolings, registry, resolve_layers, shard_batches, verify
 import store
 SEED = 42
 YAML_PATH = "configs/param_configs.yaml"
@@ -220,7 +220,7 @@ def main() -> None:
     if spec["family"] != "fake" and getattr(device, "type", "") == "cuda":
         import torch
         gpu = dict(name=torch.cuda.get_device_name(0), peak_gb=round(torch.cuda.max_memory_allocated() / 1073741824, 2))
-    marker = dict(cfg, proteins=n, batches=len(mine), chunks=state["chunks"], dim=be.dim, compute_dtype=be.dtype, truncated=sum(lens[i] < full[i] for g in mine for i in g), weights_sha256=rec, structures=folded, gpu=gpu, elapsed_s=round(time.time() - t0, 1), finished=f"{datetime.datetime.now():%F %T}")
+    marker = dict(cfg, proteins=n, batches=len(mine), chunks=state["chunks"], dim=be.dim, compute_dtype=be.dtype, last_layer=LAST_LAYER.get(spec["family"], ""), truncated=sum(lens[i] < full[i] for g in mine for i in g), weights_sha256=rec, structures=folded, gpu=gpu, elapsed_s=round(time.time() - t0, 1), finished=f"{datetime.datetime.now():%F %T}")
     tmp = Path(f"{args.done}.tmp"); tmp.write_text(json.dumps(marker, indent=1)); tmp.replace(args.done)
     log(f"{spec['name']} shard {args.shard}/{args.shards}: {n:,} proteins in {state['chunks']} chunk(s), layers {layers}, {pools[layers[-1]]}, {args.store_dtype}" + (", logits" if vocab else "") + (", sequence" if args.sequence else "") + (f", gpu peak {gpu['peak_gb']} GB" if gpu else ""))
     if folded: log(f"structures in {folded['dir']}: {folded['written']} written, {folded['present']} already there, {len(folded['failed'])} failed")

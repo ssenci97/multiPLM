@@ -13,6 +13,7 @@ FAMILY_MODULE = dict(esm2="esm2", esm3="esm3", esmc="esmc", esmc6b="esmc", prott
 POOLINGS = ("mean", "tokens")
 LOGIT_COLS = dict(esm2=33, esm3=33, esmc=33, esmc6b=33, fake=20)
 FOLDS = ("esm3", "fake")
+LAST_LAYER = dict(esm2="after the final layer norm (fair-esm emb_layer_norm_after)", esm3="before the final norm: output.embeddings is the raw output of block n (esm v3.2.1 TransformerStack returns norm(x), x; ESM3 passes x as embeddings and feeds norm(x) to the heads)", esmc="after transformer.norm (output.embeddings)", esmc6b="after transformer.norm (output.embeddings)", prott5="last_hidden_state, after the final layer norm", prostt5="last_hidden_state, after the final layer norm", fake="fake backend")
 CHUNK = 1 << 24
 ###################################### HELPER_FUNCTIONS
 def registry(path: Path = None) -> dict[str, dict]:
@@ -29,7 +30,7 @@ def registry(path: Path = None) -> dict[str, dict]:
 def resolve_layers(spec: dict, layers: object) -> list[int]:
     """Turn a layers setting (list of positive/negative indices, or 'all') into sorted block numbers 1..n_layers.
 
-    Layer n_layers (= -1) is the final representation each library returns (normalised); 1..n_layers-1 are raw block outputs.
+    Layer n_layers (= -1) is the final representation each library returns (normalised, except ESM3: see LAST_LAYER); 1..n_layers-1 are raw block outputs.
 
     Args:
         spec (dict): Registry row with n_layers and layers (all or last).

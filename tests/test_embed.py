@@ -115,6 +115,7 @@ def test_logits_and_sequence_are_stored_on_the_token_offsets(world):
         assert lg.shape == (len(s), 20) and "".join("ACDEFGHIKLMNPQRSTVWY"[j] for j in lg.argmax(1)) == s
     prov = json.loads((idx.parent / "s.json").read_text())
     assert prov["logits_vocab"] == list("ACDEFGHIKLMNPQRSTVWY") and json.loads(index["metadata"]["logits_vocab"]) == prov["logits_vocab"]
+    assert index["metadata"]["last_layer"] == prov["last_layer"] == "layer n (-1) is fake backend; layers 1..n-1 are raw block outputs"
 
 def test_turning_logits_on_discards_old_chunks(world):
     tmp, _ = world

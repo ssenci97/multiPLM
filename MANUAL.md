@@ -192,7 +192,16 @@ with safe_open(f"results/<a>/embeddings/esmc_300m/{part['file']}", framework="nu
 | 03_embed esm2_t33_650M, esmc_600m, esm3, prott5 | 2 | 8 GB | 240–480 min | as above (2.3–5.5 GB checkpoints) |
 | 03_embed esm2_t36_3B, prostt5, esmc_6b | 2 | 16 GB | 240–720 min | ProstT5 11.3 GB and ESM2 3B 5.7 GB checkpoints; 6B loads one 5 GB shard at a time |
 
-The user approved these asks (2026-11-14). After the first runs, memory and time are learned from `sacct` (OOM or timeout doubles the ask).
+The user approved these asks (2026-11-14). After the first runs, past runs (`sacct`, log footer) may only raise an ask, never lower it below these defaults:
+
+| Rule | CPU jobs | GPU jobs (03_embed) |
+|---|---|---|
+| Memory | max(default, peak x input-size ratio x 1.25 + 0.5 GB); OOM doubles | max(default, peak x 1.25 + 0.5 GB), no input-size ratio (host RAM holds the model and bounded chunk buffers, not the proteins); OOM doubles |
+| Time | max(default, 2 x past minutes x input-size ratio + 10); a timeout doubles | always the default of the table above (esm3: 480 min); history neither lowers nor raises it. A shard that times out resumes from its last chunk (and skips PDB files already written) on the next launch |
+| Input-size ratio | only when every input exists at launch; otherwise 1 (and `in_bytes` is recorded as 0) | not used |
+| Caps | 32 GB, the partition walltime | 64 GB, the partition walltime |
+
+`logs/node_pick.log` gives the reason of every ask, including "default kept" when history fell below a default.
 
 | Guidance | Value |
 |---|---|

@@ -278,19 +278,27 @@ def history(root: str) -> dict[str, list[dict]]:
                                                         mem_mb=float(r["mem_mb"]), minutes_req=float(r.get("minutes") or 0), in_bytes=float(r.get("in_bytes") or 0)))
     return out
 def size_job(j: dict, obs: list[dict], limits: dict) -> None:
-    """Memory, time and cores from past runs (input-size ratio, OOM/TIMEOUT doubling, clamps); defaults when there is no history."""
+    """Memory, time and cores from past runs, never below the defaults; GPU jobs keep the default time and their host memory ignores the input size."""
     c, m0, t0 = j["cpus"], j["mem_mb"], j["minutes"]
-    inb = sum(size(p) for p in j["inputs"])
+    inb = sum(size(p) for p in j["inputs"]) if all(size(p) for p in j["inputs"]) else 0
     ok = [o for o in obs if o["state"] == "COMPLETED" and o["peak"] > 0]
     scale = lambda o: max(1.0, inb / o["in_bytes"]) if o["in_bytes"] and inb else 1.0
-    if ok:
+    if ok and j["gpu"]:
+        ref = max(ok, key=lambda o: o["peak"])
+        mem, why = SAFETY * ref["peak"] + 512, f"peak {ref['peak'] / 1024:.1f} GB ({ref['src']}) x {SAFETY} + 0.5 GB, highest of {len(ok)} run(s), no input ratio (host RAM of a GPU job does not grow with the proteins)"
+        est = min(t0, max(o["minutes"] for o in ok))
+    elif ok:
         ref = max(ok, key=lambda o: o["peak"] * scale(o))
         mem, why = SAFETY * ref["peak"] * scale(ref) + 512, f"peak {ref['peak'] / 1024:.1f} GB ({ref['src']}) x input ratio {scale(ref):.2f} x {SAFETY} + 0.5 GB, best of {len(ok)} run(s)"
-        est = max(o["minutes"] * scale(o) for o in ok); t = 2 * est + 10
-    else: mem, why, t, est = m0, j.get("why") or (("default: " + GPU_WHY) if j["gpu"] else "default 1 core / 1 GB"), t0, EST[kind(j["key"])]
+        est = max(o["minutes"] * scale(o) for o in ok)
+    else: mem, why, est = m0, j.get("why") or (("default: " + GPU_WHY) if j["gpu"] else "default 1 core / 1 GB"), EST[kind(j["key"])]
     oom = [2 * o["mem_mb"] for o in obs if o["state"] == "OUT_OF_MEMORY"]
     if oom and max(oom) > mem: mem, why = max(oom), f"2 x the {max(oom) / 2048:.1f} GB of a job that ran out of memory"
-    t = max([t] + [2 * o["minutes_req"] for o in obs if o["state"] == "TIMEOUT"])
+    if mem < m0: mem, why = m0, f"{why} = {mem / 1024:.1f} GB, below the {m0 / 1024:.1f} GB default: default kept"
+    if j["gpu"]: t, twhy = t0, f"time {t0} min: the step default, fixed for GPU jobs (history neither lowers nor raises it)"
+    else:
+        t = max([t0, 2 * est + 10 if ok else 0] + [2 * o["minutes_req"] for o in obs if o["state"] == "TIMEOUT"])
+        twhy = f"time {t0} min: the step default" if t == t0 else f"time {t:.0f} min from past runs (2 x {est:.0f} min + 10, or 2 x a timed-out ask), above the {t0} min default"
     used = [(o["cores_used"], o["cpus_req"]) for o in ok if o["cores_used"] > 0]
     if used and not j["gpu"]:
         hot = [r for u, r in used if r and u >= CPU_HOT * r]
@@ -298,7 +306,7 @@ def size_job(j: dict, obs: list[dict], limits: dict) -> None:
     cap = GPU_MEM_MAX if j["gpu"] else MEM_MAX
     tmax = min(TIME_MAX, limits.get(j["partition"], TIME_MAX)) if j["partition"] else TIME_MAX
     j.update(cpus=c, mem_mb=int(min(cap, max(MEM_MIN, mem))), est=round(est, 1), minutes=int(min(tmax, max(TIME_MIN, t))), in_bytes=inb,
-             sized=f"{why} = {mem / 1024:.1f} GB" + (f" !! capped at {cap // 1000} GB" if mem > cap else "") + (f" !! time capped at the {tmax:.0f} min limit of {j['partition']}" if t > tmax else ""))
+             sized=f"{why} = {mem / 1024:.1f} GB" + (f" !! capped at {cap // 1000} GB" if mem > cap else "") + f"; {twhy}" + (f" !! time capped at the {tmax:.0f} min limit of {j['partition']}" if t > tmax else ""))
 ###################################### SCHEDULE
 def node_table() -> list[dict]:
     """CPU nodes from sinfo with idle cores, free memory and the half-node ceiling."""

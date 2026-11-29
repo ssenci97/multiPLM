@@ -195,3 +195,19 @@ def test_summary_memory_follows_reps_and_twonn(repo):
     assert on["mem_mb"] == 1000 + pipeline.TWONN_RUNTIME_MB and "jax/DADApy" in on["why"]
     pipeline.size_job(on, [], {})
     assert on["mem_mb"] == 6000 and on["sized"].startswith("default: total size of the reps")
+
+def test_history_never_lowers_defaults_and_gpu_time_stays_default(tmp_path):
+    fa, ck = tmp_path / "s.fasta", tmp_path / "CHECKSUMS"
+    fa.write_text(">a\n" + "M" * 5000 + "\n"); ck.write_text("x" * 10)
+    run = lambda **k: {**dict(state="COMPLETED", peak=5222.0, minutes=3.0, src="sacct MaxRSS", cores_used=0.0, cpus_req=2.0, mem_mb=8000.0, minutes_req=15.0, in_bytes=10.0), **k}
+    gpu = lambda: dict(key="embed.esm3_sm_open_v1.s.1", gpu=True, cpus=2, mem_mb=8000, minutes=480, partition="DGX", inputs=[str(fa), str(ck)], why="")
+    e = gpu(); pipeline.size_job(e, [run(), run(state="TIMEOUT", minutes_req=2880.0)], {"DGX": 2880})
+    assert (e["mem_mb"], e["minutes"]) == (8000, 480) and "no input ratio" in e["sized"] and "default kept" in e["sized"] and "fixed for GPU jobs" in e["sized"]
+    e = gpu(); pipeline.size_job(e, [run(peak=10000.0, minutes=900.0)], {"DGX": 2880})
+    assert (e["mem_mb"], e["minutes"]) == (int(1.25 * 10000 + 512), 480)
+    p = dict(key="prepare.s", gpu=False, cpus=1, mem_mb=1000, minutes=30, partition="", inputs=[str(fa)], why="")
+    pipeline.size_job(p, [run(peak=10.0, minutes=1.0, in_bytes=1000.0, cpus_req=1.0)], {})
+    assert (p["mem_mb"], p["minutes"]) == (1000, 30) and "default kept" in p["sized"] and "time 30 min: the step default" in p["sized"]
+    m = dict(key="merge.b.s", gpu=False, cpus=1, mem_mb=1000, minutes=60, partition="", inputs=[str(fa), str(tmp_path / "not_yet.json")], why="")
+    pipeline.size_job(m, [run(peak=2000.0, minutes=1.0, in_bytes=10.0, cpus_req=1.0)], {})
+    assert m["in_bytes"] == 0 and m["mem_mb"] == int(1.25 * 2000 + 512) and "input ratio 1.00" in m["sized"]

@@ -57,10 +57,10 @@ def load(spec: dict, files: Path, device: torch.device, dtype: str) -> SimpleNam
             for h in hooks: h.remove()
         return reps, lgs if logits else None
     def fold(seq: str, path: Path, seed: int, steps: int) -> None:
-        """Generate the structure track of one sequence (seeded, fp32) and write it as PDB atomically."""
+        """Generate the structure track of one sequence (seeded, fp32) and write it as PDB atomically, per-residue pLDDT (0-1) in the B-factor column (to_pdb_string; to_pdb would write a constant 1.0)."""
         torch.manual_seed(seed)
         with torch.no_grad(): got = model.generate(ESMProtein(sequence=seq), GenerationConfig(track="structure", num_steps=steps))
         if isinstance(got, ESMProteinError): raise RuntimeError(f"esm3 generate: {got.error_msg}")
         tmp = Path(path).with_name(Path(path).name + ".tmp")
-        got.to_pdb(str(tmp)); os.replace(tmp, path)
+        tmp.write_text(got.to_pdb_string()); os.replace(tmp, path)
     return SimpleNamespace(dim=model.encoder.sequence_embed.embedding_dim, n_layers=n, max_length=0, dtype=name, one_at_a_time=True, vocab=model.tokenizers.sequence.convert_ids_to_tokens(range(v)), fold=fold, residues=residues)
